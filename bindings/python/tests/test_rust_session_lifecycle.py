@@ -148,6 +148,112 @@ async def test_execute_returns_result():
     assert result == "Hello!"
 
 
+class _TypedFailure(Exception):
+    pass
+
+
+class _ExecutionSuspended(BaseException):
+    """An orchestrator-owned signal; Core must not know its protocol."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [_TypedFailure, _ExecutionSuspended])
+async def test_execute_preserves_original_python_error(error_type):
+    session = await _make_initialized_session()
+    error = error_type("execution boundary")
+    error.frame = {"epoch": "one", "pending": [{"tool": "fixture", "args": {"text": "exact"}}]}
+    error.__cause__ = ValueError("original cause")
+    error.add_note("original diagnostic")
+    orchestrator = AsyncMock()
+    orchestrator.execute.side_effect = error
+    session.coordinator.mount_points["orchestrator"] = orchestrator
+    try:
+        with pytest.raises(error_type) as caught:
+            await session.execute("original request")
+        assert caught.value is error
+        assert caught.value.frame is error.frame
+        assert caught.value.__cause__ is error.__cause__
+        assert caught.value.__notes__ == ["original diagnostic"]
+        assert session.initialized
+        assert not session.coordinator.cancellation.is_cancelled
+        orchestrator.execute.assert_awaited_once()
+    finally:
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_execution_owner_can_handle_suspension_without_replaying_the_request():
+    session = await _make_initialized_session()
+    frame = {"epoch": "pause-1", "nextStep": 4}
+    signal = _ExecutionSuspended("checkpoint retained")
+    signal.frame = frame
+    calls, events = [], []
+
+    async def execute(**kwargs):
+        calls.append(kwargs["prompt"])
+        if len(calls) == 1:
+            raise signal
+        return "continued from owned checkpoint"
+
+    async def track(event, data):
+        events.append(event)
+
+    orchestrator = AsyncMock()
+    orchestrator.execute.side_effect = execute
+    session.coordinator.mount_points["orchestrator"] = orchestrator
+    session.coordinator.hooks.register("cancel:completed", track, name="suspension-cancellation")
+    try:
+        with pytest.raises(_ExecutionSuspended) as caught:
+            await session.execute("original request")
+        assert caught.value.frame is frame
+        assert calls == ["original request"] and events == []
+        assert await session.execute("explicit owner continuation") == "continued from owned checkpoint"
+        assert calls == ["original request", "explicit owner continuation"]
+        assert events == [] and not session.coordinator.cancellation.is_cancelled
+    finally:
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("immediate", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_execute_retains_cancellation_state_and_completion_event(immediate, fails):
+    session = await _make_initialized_session()
+    error = _TypedFailure("stopped execution")
+    events = []
+
+    async def execute(**kwargs):
+        token = kwargs["coordinator"].cancellation
+        (token.request_immediate if immediate else token.request_graceful)()
+        if fails:
+            raise error
+        return "stopped at boundary"
+
+    async def track(event, data):
+        events.append((event, data))
+
+    orchestrator = AsyncMock()
+    orchestrator.execute.side_effect = execute
+    session.coordinator.mount_points["orchestrator"] = orchestrator
+    session.coordinator.hooks.register("cancel:completed", track, name="cancel-tracker")
+    try:
+        if fails:
+            with pytest.raises(_TypedFailure) as caught:
+                await session.execute("request")
+            assert caught.value is error
+        else:
+            assert await session.execute("request") == "stopped at boundary"
+        assert session.coordinator.cancellation.state == ("immediate" if immediate else "graceful")
+        assert len(events) == 1 and events[0][0] == "cancel:completed"
+        assert events[0][1]["was_immediate"] is immediate
+        if fails:
+            assert "stopped execution" in events[0][1]["error"]
+        else:
+            assert "error" not in events[0][1]
+    finally:
+        await session.cleanup()
+
+
 # ---------------------------------------------------------------------------
 # Task 10: cleanup() in Rust
 # ---------------------------------------------------------------------------

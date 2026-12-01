@@ -546,9 +546,8 @@ impl PySession {
                             // Best-effort
                         }
 
-                        Err(PyErr::new::<PyRuntimeError, _>(format!(
-                            "Execution failed: {e}"
-                        )))
+                        // Preserve the orchestrator's exception type and owned payload.
+                        Err(e)
                     }
                 }
             }),
